@@ -27,6 +27,8 @@ codex mcp get qoder_cn
 | 列出我的 Qoder 模型，查一下 Qwen4-Max 有哪些推理档位 | 查询当前账号的实际能力 |
 | 把 Qoder 默认模型设为 Qwen4-Max，推理强度设为 high | 验证后保存，影响之后的新任务 |
 | 这一次用 low，让 Qoder 为下列函数设计边界测试 | 单次覆盖，保留默认值 |
+| 仅本次让 Qoder 用完整权限运行项目测试，完成后关闭任务 | 给这次 `qoder_run` 传入 `permissionMode: "full"`，完成后调用 `qoder_cancel` |
+| 查看 Qoder 默认权限，再查刚才任务的实际权限 | 分别调用 `qoder_get_config` 和 `qoder_status` |
 | 接着让它把测试改写成表格 | 延续同一个任务的上下文 |
 | 关闭刚才的任务，恢复 Qoder 桥接服务默认值 | 释放会话并清除自定义设置 |
 
@@ -38,9 +40,9 @@ codex mcp get qoder_cn
 | --- | --- |
 | `qoder_list_models` | 可选 `model`，返回模型列表和所选模型的推理档位 |
 | `qoder_get_config` | 返回保存的配置和 CLI 实际采用的设置 |
-| `qoder_set_config` | 部分更新 `model`、`reasoningEffort`、`maxConcurrent`、`timeoutSeconds` |
-| `qoder_reset_config` | 恢复 CLI 默认模型及推理设置、4 个并发、600 秒超时 |
-| `qoder_run` | 必填 `prompt`，可选 `model`、`reasoningEffort`，返回任务 `id` |
+| `qoder_set_config` | 部分更新 `model`、`reasoningEffort`、`permissionMode`、`maxConcurrent`、`timeoutSeconds` |
+| `qoder_reset_config` | 恢复受限权限、CLI 默认模型及推理设置、4 个并发、600 秒超时 |
+| `qoder_run` | 必填 `prompt`，可选 `model`、`reasoningEffort`、`permissionMode`，返回任务 `id` |
 | `qoder_status` | 按 `id` 查看状态和 `canContinue` |
 | `qoder_result` | 按 `id` 读取最新一轮文本，可用 `waitSeconds` 等待 0–20 秒 |
 | `qoder_continue` | 用 `id` 和 `prompt` 续聊，会替换上一轮结果 |
@@ -50,13 +52,31 @@ codex mcp get qoder_cn
 
 ## 数据与权限
 
+默认使用 `restricted`，旧版配置也适用。建议只在明确授权的任务中临时提高权限。例如，调用 `qoder_run` 时传入以下参数。
+
+```json
+{"prompt":"在当前临时目录创建一个测试文件 permission-test.txt，内容为 OK。","permissionMode":"full"}
+```
+
+| `permissionMode` | CLI 启动参数值 | 行为 |
+| --- | --- | --- |
+| `restricted` | `default` | 使用 CLI 默认规则，桥接服务拒绝需要额外确认的操作 |
+| `accept_edits` | `accept_edits` | CLI 自动接受允许的编辑，桥接服务拒绝其余审批请求 |
+| `auto` | `auto` | 由 CLI 自动判断，仍需确认时桥接服务拒绝 |
+| `full` | `bypass_permissions` | CLI 跳过常规审批，桥接服务只对当前任务的额外请求选择本次允许，缺少该选项时拒绝 |
+
+**完整权限会允许 Qoder 无需逐次确认就执行命令、修改或删除文件、访问网络。** 仅对可信任务启用。能调用此服务的客户端也能请求完整权限，请只连接可信客户端。
+
+- `qoder_run` 的覆盖值随任务 ID 生效，包括同一 ID 的 `qoder_continue`。用 `qoder_cancel` 关闭任务，后续新任务沿用保存的默认值。
+- 仅在明确需要持久修改时调用 `qoder_set_config`。传入 `{"permissionMode":"restricted"}` 可单独恢复受限默认值。修改或重置默认值不会撤销已打开任务的权限。
+- `qoder_status` 和 `qoder_result` 中的 `permissionMode` 是请求值。会话建立后，`actual.permissionMode` 是已核验的模式，`actual.acpMode` 是 CLI 返回的标识。完整权限对应 `yolo`。握手时模式缺失或不一致会在发送提示词前报错。
 - 提示词会交给 Qoder 处理，可能消耗账号额度。请先移除密钥和未获授权的内容。
-- 每个任务在 `work/<id>/` 中启动，不会自动挂载 Codex 当前项目。独立目录不提供操作系统级隔离。桥接服务拒绝 ACP 权限请求，CLI 仍以当前用户身份运行。
+- 每个任务在 `work/<id>/` 中启动，不会自动挂载 Codex 当前项目。独立目录不提供操作系统级隔离。CLI 仍以当前用户身份运行。
 - 任务文件可能留在磁盘。确认无需保留后再自行清理。工作目录和本机配置已加入 Git 忽略列表。
 
 ## 验证与排错
 
-- `npm test` 离线验证 MCP 握手及九个工具的注册。登录后运行 `npm run smoke` 可实际发送两轮测试消息，会使用账号额度。
+- `npm test` 离线验证 MCP 握手、九个工具的注册、权限模式及会话隔离。登录后运行 `npm run smoke` 可实际发送两轮测试消息，会使用账号额度。
 - 如果提示未登录，请在本项目目录重新执行安装步骤中的 login 命令。桌面端登录可能无法直接复用。
 - 如果只看到旧工具，请检查 `codex mcp get qoder_cn` 显示的路径并重启客户端。
 - 如需移除注册，执行 `codex mcp remove qoder_cn`。本地文件和 CLI 登录状态会保留。

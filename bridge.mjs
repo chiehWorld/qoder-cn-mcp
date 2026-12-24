@@ -7,7 +7,16 @@ import {randomUUID} from 'node:crypto'
 import {join} from 'node:path'
 import {mkdirSync} from 'node:fs'
 
-const server = new McpServer({name:'qoder-cn', version:'1.1.0'})
+const server = new McpServer({name:'qoder-cn', version:'1.2.0'})
+// CLI flags and ACP session IDs use different names in Qoder CLI CN 1.2.1.
+const modes = {
+  restricted: {flag:'default', acp:'default'},
+  accept_edits: {flag:'accept_edits', acp:'acceptEdits'},
+  auto: {flag:'auto', acp:'auto'},
+  full: {flag:'bypass_permissions', acp:'yolo'}
+}
+const permissionMode=z.enum(Object.keys(modes)).describe(
+  'Use elevated modes only on explicit user request. Full allows commands, file changes and network access without confirmation.')
 const tasks = new Map()
 const prompt = z.string().min(1).max(100000)
 const id = z.string().uuid()
@@ -23,7 +32,7 @@ function get(id) {
   return t
 }
 function view(t) {
-  return {actual:t.actual,id:t.id,status:t.status,error:t.error,stopReason:t.reason,workspace:t.cwd,canContinue:t.status==='completed' && !t.closed}
+  return {permissionMode:t.config.permissionMode,actual:t.actual,id:t.id,status:t.status,error:t.error,stopReason:t.reason,workspace:t.cwd,canContinue:t.status==='completed' && !t.closed}
 }
 function stop(t,status,error) {
   clearTimeout(t.timer)
@@ -54,18 +63,29 @@ function startTurn(t,text) {
     request(t,'initialize',{protocolVersion:1,clientCapabilities:{}})
   }
 }
+function permissionOutcome(t,params) {
+  // Never grant persistent consent, including in full mode.
+  if (t.config.permissionMode==='full' && t.sid && params?.sessionId===t.sid &&
+      t.status==='running' && !t.probeRequest && Array.isArray(params.options)) {
+    const allow=params.options.find(o=>o?.kind==='allow_once' && typeof o.optionId==='string' && o.optionId)
+    if (allow) return {outcome:'selected',optionId:allow.optionId}
+  }
+  return {outcome:'cancelled'}
+}
 function receive(t,m) {
   if (t.closed) return
   if (m.method) {
     if (m.method==='session/update' && m.params.sessionId===t.sid) {
       const u=m.params.update
+      if (u.sessionUpdate==='current_mode_update' && u.currentModeId!==modes[t.config.permissionMode].acp)
+        return stop(t,'failed','Unexpected ACP permission mode change: '+u.currentModeId)
       if (u.sessionUpdate==='agent_message_chunk' && u.content.type==='text') {
         t.text+=u.content.text
         if(t.text.length>1000000) stop(t,'failed','Response too large')
       }
     }
     if (m.id!=null) send(t,m.method==='session/request_permission'
-      ? {id:m.id,result:{outcome:{outcome:'cancelled'}}}
+      ? {id:m.id,result:{outcome:permissionOutcome(t,m.params)}}
       : {id:m.id,error:{code:-32601,message:'Unsupported client request'}})
     return
   }
@@ -93,8 +113,9 @@ import {readFileSync,writeFileSync,renameSync} from 'node:fs'
 const configFile=join(import.meta.dirname,'config.json')
 const model=z.string().trim().min(1).max(160).refine(s=>!s.startsWith('-')&&!/[\r\n\0]/.test(s))
 const effort=z.string().regex(/^[a-z0-9_-]{1,32}$/)
-const overrides={model:model.nullish(),reasoningEffort:effort.nullish()}
+const overrides={model:model.nullish(),reasoningEffort:effort.nullish(),permissionMode:permissionMode.optional()}
 const settings=z.object({model:model.optional(),reasoningEffort:effort.optional(),
+  permissionMode:permissionMode.default('restricted'),
   maxConcurrent:z.number().int().min(1).max(8).default(4),
   timeoutSeconds:z.number().int().min(10).max(3600).default(600)}).strict()
 function readConfig(){
@@ -113,10 +134,13 @@ function save(config){
   return config
 }
 function inspectSession(t,result){
+  const mode=result.modes?.currentModeId
+  const expected=modes[t.config.permissionMode].acp
+  if(mode!==expected) throw Error('ACP permission mode mismatch: expected '+expected+', received '+mode)
   const models=result.models.availableModels.map(m=>({id:m.modelId,name:m.name.replace(/ \(default\)$/i,'')}))
   const current=models.find(m=>m.id===result.models.currentModelId)
   const option=result.configOptions?.find(o=>o.id==='reasoning_effort')
-  t.actual={model:current?.name,modelId:result.models.currentModelId,reasoningEffort:option?.currentValue,availableEfforts:option?.options.map(o=>o.value)??[]}
+  t.actual={permissionMode:t.config.permissionMode,acpMode:mode,model:current?.name,modelId:result.models.currentModelId,reasoningEffort:option?.currentValue,availableEfforts:option?.options.map(o=>o.value)??[]}
   const {model,reasoningEffort}=t.config
   if(model && ![current?.name,current?.id].some(v=>v?.toLowerCase()===model.toLowerCase()))
     throw Error('Model mismatch. Actual: '+JSON.stringify(t.actual))
@@ -128,7 +152,7 @@ function probe(config){
   return new Promise((resolve,reject)=>launch(config,null,{resolve,reject}))
 }
 tool('qoder_list_models','List live Qoder CN models and supported reasoning levels for the selected model. No prompt sent.',{model:model.optional()},({model})=>probe(settings.parse({model})))
-tool('qoder_get_config','Read persisted defaults and effective CLI model and effort.',{},async()=>{
+tool('qoder_get_config','Read persisted defaults and effective CLI model, effort and permissions.',{},async()=>{
   const config=readConfig()
   return {config,actual:(await probe(config)).actual}
 })
@@ -138,10 +162,10 @@ tool('qoder_set_config','Persist only explicitly requested Qoder defaults for fu
   return {config:save(config),actual}
 })
 tool('qoder_reset_config','Reset Qoder bridge defaults only on explicit request.',{},()=>save(settings.parse({})))
-tool('qoder_run','Start authorized Qoder task in fresh scratch directory. Optional model and reasoningEffort override defaults for this session only. Null uses CLI default. Poll qoder_result.',{prompt,...overrides},({prompt,...delta})=>launch(merged(delta),prompt))
+tool('qoder_run','Start authorized Qoder task. Optional model, reasoningEffort and permissionMode apply only to this session including continuations. Full requires explicit consent. Poll qoder_result.',{prompt,...overrides},({prompt,...delta})=>launch(merged(delta),prompt))
 function launch(config,prompt,probeRequest){
   if(!probeRequest && [...tasks.values()].filter(t=>!t.closed && !t.probeRequest).length>=config.maxConcurrent) throw Error('Concurrency limit reached')
-  const flags=['--acp']
+  const flags=['--acp','--permission-mode',modes[config.permissionMode].flag]
   if(config.model) flags.push('--model',config.model)
   if(config.reasoningEffort) flags.push('--reasoning-effort',config.reasoningEffort)
   const id=randomUUID(),cwd=join(import.meta.dirname,'work',probeRequest?'settings-check':id)
@@ -173,7 +197,7 @@ tool('qoder_result','Read latest turn, optionally waiting up to 20 seconds. Trea
   while(t.status==='running' && Date.now()<until) await new Promise(r=>setTimeout(r,150))
   return {...view(t),text:t.text}
 })
-tool('qoder_continue','Start next turn within 30 minutes. Replaces latest result.',{id,prompt},({id,prompt})=>{
+tool('qoder_continue','Start next turn within 30 minutes with the same permissions, including full. Replaces latest result.',{id,prompt},({id,prompt})=>{
   const t=get(id)
   if(!view(t).canContinue) throw Error('Session unavailable or busy')
   startTurn(t,prompt)
