@@ -1,12 +1,12 @@
 # Qoder CN MCP
 
-在 Codex 里用自然语言调用 Qoder 国内版。这个非官方 MCP 服务通过 stdio 接收请求，再用 ACP 启动本机 Qoder CLI CN。无需打开 Qoder Desktop，也不监听网络端口。
+在 Codex、Antigravity 等支持 stdio MCP 的客户端里用自然语言调用 Qoder 国内版。这个非官方 MCP 服务通过 stdio 接收请求，再用 ACP 启动本机 Qoder CLI CN。无需打开 Qoder Desktop，也不监听网络端口。
 
-> 试试在 Codex 中说“请调用 Qoder，计算 43 × 17，只返回结果，然后关闭任务。”预期回复为 731。
+> 试试在客户端中说“请调用 Qoder，计算 43 × 17，只返回结果，然后关闭任务。”预期回复为 731。
 
 ## 安装与连接
 
-以下步骤适用于 Windows PowerShell。准备 Git、Node.js 22.12+、npm、Codex CLI 和可用的 Qoder 国内版账号。安装位置需要可写。
+以下步骤适用于 Windows PowerShell。准备 Git、Node.js 22.12+、npm、可用的 Qoder 国内版账号，以及 Codex CLI 或 Antigravity。安装位置需要可写。
 
 ```powershell
 git clone https://github.com/chiehWorld/qoder-cn-mcp.git
@@ -14,15 +14,43 @@ cd qoder-cn-mcp
 npm.cmd ci --ignore-scripts
 npm.cmd test
 .\node_modules\.bin\qodercn.cmd login
+```
+
+完成浏览器登录后再注册服务。
+
+### Codex
+
+```powershell
 codex mcp add qoder_cn -- (Get-Command node.exe).Source (Resolve-Path .\bridge.mjs).Path
 codex mcp get qoder_cn
 ```
 
-完成浏览器登录后再注册服务。重新启动 Codex，询问“请用 Qoder MCP 查看当前模型和可用推理档位”。其他支持 stdio 的 MCP 客户端可以把 Node 可执行文件设为 command，把 bridge.mjs 的绝对路径作为唯一参数。
+重新启动 Codex，询问“请用 Qoder MCP 查看当前模型和可用推理档位”。
+
+### Antigravity
+
+编辑全局 MCP 配置文件 `~/.gemini/config/mcp_config.json`（Windows 路径通常为 `C:\Users\<用户名>\.gemini\config\mcp_config.json`），在 `mcpServers` 中添加 `qoder_cn`（注意将路径替换为你本机的实际绝对路径）：
+
+```json
+{
+  "mcpServers": {
+    "qoder_cn": {
+      "command": "C:\\Program Files\\nodejs\\node.exe",
+      "args": [
+        "C:\\path\\to\\qoder-cn-mcp\\bridge.mjs"
+      ]
+    }
+  }
+}
+```
+
+保存后重启 Antigravity，或在 **Additional Options (...) > MCP Servers** 中刷新并确认 9 个 `qoder_*` 工具已加载，再询问“请用 Qoder MCP 查看当前模型和可用推理档位”。
+
+其他支持 stdio 的 MCP 客户端可以把 Node 可执行文件设为 command，把 `bridge.mjs` 的绝对路径作为唯一参数。
 
 ## 用自然语言控制
 
-| 对 Codex 说 | 作用 |
+| 对客户端说 | 作用 |
 | --- | --- |
 | 列出我的 Qoder 模型，查一下 Qwen4-Max 有哪些推理档位 | 查询当前账号的实际能力 |
 | 把 Qoder 默认模型设为 Qwen4-Max，推理强度设为 high | 验证后保存，影响之后的新任务 |
@@ -71,14 +99,14 @@ codex mcp get qoder_cn
 - 仅在明确需要持久修改时调用 `qoder_set_config`。传入 `{"permissionMode":"restricted"}` 可单独恢复受限默认值。修改或重置默认值不会撤销已打开任务的权限。
 - `qoder_status` 和 `qoder_result` 中的 `permissionMode` 是请求值。会话建立后，`actual.permissionMode` 是已核验的模式，`actual.acpMode` 是 CLI 返回的标识。完整权限对应 `yolo`。握手时模式缺失或不一致会在发送提示词前报错。
 - 提示词会交给 Qoder 处理，可能消耗账号额度。请先移除密钥和未获授权的内容。
-- 每个任务在 `work/<id>/` 中启动，不会自动挂载 Codex 当前项目。独立目录不提供操作系统级隔离。CLI 仍以当前用户身份运行。
+- 每个任务在 `work/<id>/` 中启动，不会自动挂载当前工作区项目。独立目录不提供操作系统级隔离。CLI 仍以当前用户身份运行。
 - 任务文件可能留在磁盘。确认无需保留后再自行清理。工作目录和本机配置已加入 Git 忽略列表。
 
 ## 验证与排错
 
 - `npm test` 离线验证 MCP 握手、九个工具的注册、权限模式及会话隔离。登录后运行 `npm run smoke` 可实际发送两轮测试消息，会使用账号额度。
 - 如果提示未登录，请在本项目目录重新执行安装步骤中的 login 命令。桌面端登录可能无法直接复用。
-- 如果只看到旧工具，请检查 `codex mcp get qoder_cn` 显示的路径并重启客户端。
-- 如需移除注册，执行 `codex mcp remove qoder_cn`。本地文件和 CLI 登录状态会保留。
+- 如果只看到旧工具，请检查 Codex 的 `codex mcp get qoder_cn` 或 Antigravity 的 `~/.gemini/config/mcp_config.json` 中配置的 `bridge.mjs` 路径是否指向最新仓库，然后重启客户端。
+- 如需移除注册，Codex 执行 `codex mcp remove qoder_cn`，Antigravity 则从 `~/.gemini/config/mcp_config.json` 中删除 `qoder_cn` 条目。本地文件和 CLI 登录状态会保留。
 
 本项目固定使用 Qoder CLI CN 1.2.1 的 npm 包运行入口。升级依赖后请重新执行两项测试。参阅 [Qoder CN 安装指南](https://docs.qoder.cn/cli/installation) 和 [ACP 文档](https://docs.qoder.cn/cli/acp)。
